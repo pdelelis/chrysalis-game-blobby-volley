@@ -1,0 +1,811 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Blobby Volley</title>
+<link href="https://fonts.googleapis.com/css2?family=Press+Start+2P&display=swap" rel="stylesheet">
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+html, body { width: 100%; height: 100%; overflow: hidden; background: #1a1a2e; display: flex; align-items: center; justify-content: center; }
+canvas { display: block; image-rendering: pixelated; }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<script>
+'use strict';
+
+// ─── Constants ───
+const W = 800, H = 600;
+const GROUND_Y = 520;
+const NET_X = W / 2, NET_W = 8, NET_TOP = 300;
+const BALL_R = 12;
+const BLOB_W = 70, BLOB_H = 50;
+const GRAVITY = 0.45;
+const BLOB_SPEED = 4.5;
+const BLOB_JUMP = -10;
+const BALL_BOUNCE = 0.75;
+const WIN_SCORE = 15;
+const MAX_TOUCHES = 3;
+const FPS = 60;
+
+// ─── Canvas Setup ───
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+canvas.width = W;
+canvas.height = H;
+
+function resize() {
+  const scale = Math.min(window.innerWidth / W, window.innerHeight / H);
+  canvas.style.width = (W * scale) + 'px';
+  canvas.style.height = (H * scale) + 'px';
+}
+window.addEventListener('resize', resize);
+resize();
+
+// ─── Input ───
+const keys = {};
+window.addEventListener('keydown', e => { keys[e.code] = true; e.preventDefault(); });
+window.addEventListener('keyup', e => { keys[e.code] = false; });
+
+// ─── Game State ───
+let state = 'menu'; // menu, playing, paused, gameover
+let mode = 'cpu';   // cpu, pvp
+let server = 0;     // 0 = left, 1 = right
+let scores = [0, 0];
+let touches = [0, 0];
+let lastToucher = -1;
+let winner = -1;
+let serveReady = true;
+let pauseDebounce = false;
+
+// ─── Entities ───
+function makeBlob(x, side, color, eyeColor) {
+  return {
+    x, y: GROUND_Y, side, color, eyeColor,
+    vx: 0, vy: 0,
+    grounded: true,
+    squash: 1.0,
+    baseX: x
+  };
+}
+
+function makeBall() {
+  const bx = server === 0 ? 200 : 600;
+  return {
+    x: bx, y: 200,
+    vx: 0, vy: 0,
+    rotation: 0,
+    active: false,
+    trail: []
+  };
+}
+
+let blobs = [
+  makeBlob(200, 0, '#e63946', '#fff'),
+  makeBlob(600, 1, '#457b9d', '#fff')
+];
+let ball = makeBall();
+
+function resetRound() {
+  blobs[0].x = 200; blobs[0].y = GROUND_Y; blobs[0].vx = 0; blobs[0].vy = 0; blobs[0].grounded = true; blobs[0].squash = 1.0;
+  blobs[1].x = 600; blobs[1].y = GROUND_Y; blobs[1].vx = 0; blobs[1].vy = 0; blobs[1].grounded = true; blobs[1].squash = 1.0;
+  ball = makeBall();
+  touches = [0, 0];
+  lastToucher = -1;
+  serveReady = true;
+}
+
+function startGame(m) {
+  mode = m;
+  scores = [0, 0];
+  server = 0;
+  winner = -1;
+  state = 'playing';
+  resetRound();
+}
+
+// ─── Physics ───
+function updateBlob(b, moveLeft, moveRight, jump) {
+  // Horizontal
+  b.vx = 0;
+  if (moveLeft) b.vx = -BLOB_SPEED;
+  if (moveRight) b.vx = BLOB_SPEED;
+  b.x += b.vx;
+
+  // Constrain to own side
+  const halfW = BLOB_W / 2;
+  if (b.side === 0) {
+    if (b.x < halfW) b.x = halfW;
+    if (b.x > NET_X - NET_W / 2 - halfW) b.x = NET_X - NET_W / 2 - halfW;
+  } else {
+    if (b.x < NET_X + NET_W / 2 + halfW) b.x = NET_X + NET_W / 2 + halfW;
+    if (b.x > W - halfW) b.x = W - halfW;
+  }
+
+  // Vertical
+  if (jump && b.grounded) {
+    b.vy = BLOB_JUMP;
+    b.grounded = false;
+    b.squash = 0.8;
+  }
+  b.vy += GRAVITY;
+  b.y += b.vy;
+
+  if (b.y >= GROUND_Y) {
+    b.y = GROUND_Y;
+    b.vy = 0;
+    if (!b.grounded) {
+      b.squash = 1.3; // land squash
+    }
+    b.grounded = true;
+  }
+
+  // Squash recovery
+  b.squash += (1.0 - b.squash) * 0.15;
+}
+
+function updateBall() {
+  if (!ball.active) return;
+
+  ball.vy += GRAVITY;
+  ball.x += ball.vx;
+  ball.y += ball.vy;
+  ball.rotation += ball.vx * 0.05;
+
+  // Trail
+  ball.trail.push({ x: ball.x, y: ball.y });
+  if (ball.trail.length > 8) ball.trail.shift();
+
+  // Wall bounce
+  if (ball.x - BALL_R < 0) { ball.x = BALL_R; ball.vx = Math.abs(ball.vx) * BALL_BOUNCE; }
+  if (ball.x + BALL_R > W) { ball.x = W - BALL_R; ball.vx = -Math.abs(ball.vx) * BALL_BOUNCE; }
+
+  // Ceiling
+  if (ball.y - BALL_R < 0) { ball.y = BALL_R; ball.vy = Math.abs(ball.vy) * BALL_BOUNCE; }
+
+  // Net collision
+  if (ball.y + BALL_R > NET_TOP && ball.y - BALL_R < GROUND_Y) {
+    // Side collision
+    if (ball.x + BALL_R > NET_X - NET_W / 2 && ball.x - BALL_R < NET_X + NET_W / 2) {
+      if (ball.vx > 0 && ball.x < NET_X) {
+        ball.x = NET_X - NET_W / 2 - BALL_R;
+        ball.vx = -Math.abs(ball.vx) * BALL_BOUNCE;
+      } else if (ball.vx < 0 && ball.x > NET_X) {
+        ball.x = NET_X + NET_W / 2 + BALL_R;
+        ball.vx = Math.abs(ball.vx) * BALL_BOUNCE;
+      }
+    }
+  }
+  // Net top collision
+  if (ball.x + BALL_R > NET_X - NET_W / 2 - 5 && ball.x - BALL_R < NET_X + NET_W / 2 + 5) {
+    if (ball.y + BALL_R > NET_TOP && ball.y + BALL_R < NET_TOP + 15 && ball.vy > 0) {
+      ball.y = NET_TOP - BALL_R;
+      ball.vy = -Math.abs(ball.vy) * BALL_BOUNCE;
+    }
+  }
+
+  // Ground → fault
+  if (ball.y + BALL_R >= GROUND_Y) {
+    ball.y = GROUND_Y - BALL_R;
+    ball.active = false;
+    const faultSide = ball.x < NET_X ? 0 : 1;
+    handleFault(faultSide);
+  }
+}
+
+function checkBlobBallCollision(b) {
+  const blobTopY = b.y - BLOB_H * (2 - b.squash);
+  const dx = ball.x - b.x;
+  const dy = ball.y - (blobTopY + BLOB_H * 0.3);
+  const collideW = BLOB_W / 2 + BALL_R;
+  const collideH = BLOB_H * 0.8 + BALL_R;
+  const normX = dx / collideW;
+  const normY = dy / collideH;
+  const dist = normX * normX + normY * normY;
+
+  if (dist < 1 && ball.y < b.y) {
+    // Check touches
+    if (lastToucher === b.side) {
+      touches[b.side]++;
+    } else {
+      lastToucher = b.side;
+      touches[b.side] = 1;
+      touches[1 - b.side] = 0;
+    }
+
+    if (touches[b.side] > MAX_TOUCHES) {
+      ball.active = false;
+      handleFault(b.side);
+      return;
+    }
+
+    // Bounce
+    const angle = Math.atan2(dy, dx);
+    const speed = Math.sqrt(ball.vx * ball.vx + ball.vy * ball.vy);
+    const newSpeed = Math.max(speed, 7) * 0.9;
+    ball.vx = Math.cos(angle) * newSpeed;
+    ball.vy = Math.sin(angle) * newSpeed;
+
+    // Push out
+    const pushDist = Math.sqrt(dist);
+    ball.x = b.x + (dx / pushDist) * collideW;
+    ball.y = (blobTopY + BLOB_H * 0.3) + (dy / pushDist) * collideH;
+
+    // Min upward velocity
+    if (ball.vy > -3) ball.vy = -3;
+
+    b.squash = 0.85;
+  }
+}
+
+function handleFault(faultSide) {
+  if (faultSide !== server) {
+    // Serving player's opponent faulted → server scores
+    scores[server]++;
+  } else {
+    // Server faulted → service changes
+    server = 1 - server;
+  }
+
+  // Check win
+  const maxS = Math.max(scores[0], scores[1]);
+  const diff = Math.abs(scores[0] - scores[1]);
+  if (maxS >= WIN_SCORE && diff >= 2) {
+    winner = scores[0] > scores[1] ? 0 : 1;
+    state = 'gameover';
+    return;
+  }
+
+  resetRound();
+}
+
+// ─── AI ───
+function updateAI(b) {
+  if (!ball.active) {
+    // Go to serve position if server
+    if (server === b.side) {
+      const target = 600;
+      if (Math.abs(b.x - target) > 10) {
+        if (b.x < target) b.vx = BLOB_SPEED * 0.5;
+        else b.vx = -BLOB_SPEED * 0.5;
+        b.x += b.vx;
+      }
+    }
+    return;
+  }
+
+  // Predict where ball will be
+  let predX = ball.x + ball.vx * 15;
+  let predY = ball.y + ball.vy * 10;
+
+  // Only react if ball is on AI's side or heading towards it
+  const ballComingToMe = ball.vx > 0 || ball.x > NET_X;
+
+  if (ballComingToMe) {
+    // Move towards predicted position
+    const diff = predX - b.x;
+    if (Math.abs(diff) > 15) {
+      if (diff > 0) updateBlob(b, false, true, false);
+      else updateBlob(b, true, false, false);
+    } else {
+      updateBlob(b, false, false, false);
+    }
+
+    // Jump if ball is close and above
+    const dx = ball.x - b.x;
+    const dy = ball.y - b.y;
+    if (Math.abs(dx) < 120 && dy < -20 && ball.y < NET_TOP + 50 && b.grounded) {
+      // Add slight randomness to make AI imperfect
+      if (Math.random() > 0.15) {
+        b.vy = BLOB_JUMP;
+        b.grounded = false;
+        b.squash = 0.8;
+      }
+    }
+  } else {
+    // Ball on other side, return to center-ish position
+    const homeX = 600;
+    const diff = homeX - b.x;
+    if (Math.abs(diff) > 20) {
+      if (diff > 0) updateBlob(b, false, true, false);
+      else updateBlob(b, true, false, false);
+    } else {
+      updateBlob(b, false, false, false);
+    }
+  }
+
+  // Gravity & ground (already partially handled but ensure)
+  b.vy += GRAVITY;
+  b.y += b.vy;
+  if (b.y >= GROUND_Y) {
+    b.y = GROUND_Y;
+    b.vy = 0;
+    if (!b.grounded) b.squash = 1.3;
+    b.grounded = true;
+  }
+  b.squash += (1.0 - b.squash) * 0.15;
+
+  // Constrain
+  const halfW = BLOB_W / 2;
+  if (b.x < NET_X + NET_W / 2 + halfW) b.x = NET_X + NET_W / 2 + halfW;
+  if (b.x > W - halfW) b.x = W - halfW;
+}
+
+// ─── Serve ───
+function serve() {
+  if (!serveReady || ball.active) return;
+  ball.active = true;
+  serveReady = false;
+  ball.vx = server === 0 ? 2.5 : -2.5;
+  ball.vy = -8;
+  touches[server] = 1;
+  lastToucher = server;
+}
+
+// ─── Update ───
+function update() {
+  if (state !== 'playing') return;
+
+  // Pause toggle
+  if (keys['KeyP'] && !pauseDebounce) {
+    state = 'paused';
+    pauseDebounce = true;
+    return;
+  }
+  if (!keys['KeyP']) pauseDebounce = false;
+
+  // Player 1 controls
+  updateBlob(blobs[0], keys['KeyA'], keys['KeyD'], keys['KeyW']);
+
+  // Player 2 / AI
+  if (mode === 'pvp') {
+    updateBlob(blobs[1], keys['ArrowLeft'], keys['ArrowRight'], keys['ArrowUp']);
+  } else {
+    updateAI(blobs[1]);
+  }
+
+  // Serve
+  if (keys['Space']) serve();
+  // Auto-serve for AI when it's server
+  if (mode === 'cpu' && server === 1 && !ball.active && serveReady) {
+    if (Math.random() < 0.02) serve();
+  }
+
+  // Ball physics
+  updateBall();
+
+  // Blob-ball collisions
+  if (ball.active) {
+    checkBlobBallCollision(blobs[0]);
+    checkBlobBallCollision(blobs[1]);
+  }
+}
+
+// ─── Drawing ───
+function drawBackground() {
+  // Sky gradient
+  const skyGrad = ctx.createLinearGradient(0, 0, 0, GROUND_Y);
+  skyGrad.addColorStop(0, '#87CEEB');
+  skyGrad.addColorStop(0.5, '#B0E0FF');
+  skyGrad.addColorStop(1, '#E0F4FF');
+  ctx.fillStyle = skyGrad;
+  ctx.fillRect(0, 0, W, GROUND_Y);
+
+  // Sun
+  ctx.fillStyle = '#FFE066';
+  ctx.beginPath();
+  ctx.arc(680, 80, 45, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillStyle = '#FFF7B0';
+  ctx.beginPath();
+  ctx.arc(680, 80, 35, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Clouds
+  drawCloud(120, 60, 0.8);
+  drawCloud(450, 40, 0.6);
+  drawCloud(300, 100, 1.0);
+
+  // Ground (sand)
+  const sandGrad = ctx.createLinearGradient(0, GROUND_Y, 0, H);
+  sandGrad.addColorStop(0, '#F4D58D');
+  sandGrad.addColorStop(1, '#D4A853');
+  ctx.fillStyle = sandGrad;
+  ctx.fillRect(0, GROUND_Y, W, H - GROUND_Y);
+
+  // Ground line
+  ctx.strokeStyle = '#C49A40';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(0, GROUND_Y);
+  ctx.lineTo(W, GROUND_Y);
+  ctx.stroke();
+}
+
+function drawCloud(x, y, scale) {
+  ctx.fillStyle = 'rgba(255,255,255,0.8)';
+  ctx.beginPath();
+  ctx.arc(x, y, 25 * scale, 0, Math.PI * 2);
+  ctx.arc(x + 25 * scale, y - 10 * scale, 20 * scale, 0, Math.PI * 2);
+  ctx.arc(x + 50 * scale, y, 22 * scale, 0, Math.PI * 2);
+  ctx.arc(x + 25 * scale, y + 5 * scale, 18 * scale, 0, Math.PI * 2);
+  ctx.fill();
+}
+
+function drawNet() {
+  // Pole
+  ctx.fillStyle = '#888';
+  ctx.fillRect(NET_X - NET_W / 2, NET_TOP, NET_W, GROUND_Y - NET_TOP);
+
+  // Net lines
+  ctx.strokeStyle = '#aaa';
+  ctx.lineWidth = 1;
+  for (let y = NET_TOP + 15; y < GROUND_Y; y += 15) {
+    ctx.beginPath();
+    ctx.moveTo(NET_X - 12, y);
+    ctx.lineTo(NET_X + 12, y);
+    ctx.stroke();
+  }
+
+  // Top cap
+  ctx.fillStyle = '#fff';
+  ctx.beginPath();
+  ctx.arc(NET_X, NET_TOP, 6, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.strokeStyle = '#666';
+  ctx.lineWidth = 1.5;
+  ctx.stroke();
+}
+
+function drawBlob(b) {
+  const sx = 1.0 / b.squash;
+  const sy = b.squash;
+
+  ctx.save();
+  ctx.translate(b.x, b.y);
+  ctx.scale(sx, sy);
+
+  // Shadow
+  ctx.fillStyle = 'rgba(0,0,0,0.15)';
+  ctx.beginPath();
+  ctx.ellipse(0, 5, BLOB_W / 2 * 0.8, 8, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Body (dome shape)
+  ctx.fillStyle = b.color;
+  ctx.beginPath();
+  ctx.arc(0, 0, BLOB_W / 2, Math.PI, 0); // top dome
+  ctx.lineTo(BLOB_W / 2, 0);
+  ctx.arc(0, 0, BLOB_W / 2, 0, Math.PI); // close bottom flat
+  ctx.fill();
+
+  // Body gradient overlay
+  const bGrad = ctx.createRadialGradient(-10, -15, 5, 0, 0, BLOB_W / 2);
+  bGrad.addColorStop(0, 'rgba(255,255,255,0.35)');
+  bGrad.addColorStop(1, 'rgba(0,0,0,0.1)');
+  ctx.fillStyle = bGrad;
+  ctx.beginPath();
+  ctx.arc(0, 0, BLOB_W / 2, Math.PI, 0);
+  ctx.lineTo(BLOB_W / 2, 0);
+  ctx.arc(0, 0, BLOB_W / 2, 0, Math.PI);
+  ctx.fill();
+
+  // Eyes
+  const eyeOffsetX = 10;
+  const eyeY = -15;
+  // Left eye
+  ctx.fillStyle = '#fff';
+  ctx.beginPath();
+  ctx.ellipse(-eyeOffsetX, eyeY, 7, 8, 0, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillStyle = '#222';
+  ctx.beginPath();
+  ctx.arc(-eyeOffsetX + 2, eyeY + 1, 3.5, 0, Math.PI * 2);
+  ctx.fill();
+  // Right eye
+  ctx.fillStyle = '#fff';
+  ctx.beginPath();
+  ctx.ellipse(eyeOffsetX, eyeY, 7, 8, 0, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillStyle = '#222';
+  ctx.beginPath();
+  ctx.arc(eyeOffsetX + 2, eyeY + 1, 3.5, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.restore();
+}
+
+function drawBall() {
+  if (!ball.active && state === 'playing') {
+    // Show ball at serve position
+    const sx = server === 0 ? blobs[0].x : blobs[1].x;
+    const sy = blobs[server].y - BLOB_H - BALL_R - 10;
+    ctx.fillStyle = 'rgba(255,220,50,0.5)';
+    ctx.beginPath();
+    ctx.arc(sx, sy, BALL_R, 0, Math.PI * 2);
+    ctx.fill();
+    return;
+  }
+  if (!ball.active) return;
+
+  // Trail
+  for (let i = 0; i < ball.trail.length; i++) {
+    const alpha = (i / ball.trail.length) * 0.3;
+    const r = BALL_R * (0.3 + 0.7 * i / ball.trail.length);
+    ctx.fillStyle = `rgba(255,220,50,${alpha})`;
+    ctx.beginPath();
+    ctx.arc(ball.trail[i].x, ball.trail[i].y, r, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Ball body
+  ctx.save();
+  ctx.translate(ball.x, ball.y);
+  ctx.rotate(ball.rotation);
+
+  ctx.fillStyle = '#FFDC32';
+  ctx.beginPath();
+  ctx.arc(0, 0, BALL_R, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Highlight
+  const hGrad = ctx.createRadialGradient(-3, -4, 2, 0, 0, BALL_R);
+  hGrad.addColorStop(0, 'rgba(255,255,255,0.6)');
+  hGrad.addColorStop(1, 'rgba(255,255,255,0)');
+  ctx.fillStyle = hGrad;
+  ctx.beginPath();
+  ctx.arc(0, 0, BALL_R, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Cross pattern
+  ctx.strokeStyle = 'rgba(200,160,0,0.4)';
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(-BALL_R, 0);
+  ctx.lineTo(BALL_R, 0);
+  ctx.moveTo(0, -BALL_R);
+  ctx.lineTo(0, BALL_R);
+  ctx.stroke();
+
+  ctx.restore();
+}
+
+function drawScore() {
+  ctx.font = '24px "Press Start 2P", monospace';
+  ctx.textAlign = 'center';
+
+  // Left score
+  ctx.fillStyle = '#e63946';
+  ctx.fillText(scores[0], W / 2 - 60, 40);
+
+  // Separator
+  ctx.fillStyle = '#333';
+  ctx.fillText(':', W / 2, 40);
+
+  // Right score
+  ctx.fillStyle = '#457b9d';
+  ctx.fillText(scores[1], W / 2 + 60, 40);
+
+  // Serve indicator
+  ctx.font = '10px "Press Start 2P", monospace';
+  ctx.fillStyle = '#FFD700';
+  const serveX = server === 0 ? W / 2 - 60 : W / 2 + 60;
+  ctx.fillText('SERVE', serveX, 58);
+
+  // Touch counters
+  ctx.font = '10px "Press Start 2P", monospace';
+  if (ball.active && lastToucher >= 0) {
+    ctx.fillStyle = 'rgba(0,0,0,0.4)';
+    const tx = lastToucher === 0 ? blobs[0].x : blobs[1].x;
+    ctx.fillText(touches[lastToucher] + '/' + MAX_TOUCHES, tx, blobs[lastToucher].y - BLOB_H - 25);
+  }
+}
+
+function drawMenu() {
+  drawBackground();
+  drawNet();
+
+  // Decorative blobs
+  drawBlob({ x: 250, y: GROUND_Y, color: '#e63946', squash: 1.0 });
+  drawBlob({ x: 550, y: GROUND_Y, color: '#457b9d', squash: 1.0 });
+
+  // Title
+  ctx.font = '36px "Press Start 2P", monospace';
+  ctx.textAlign = 'center';
+
+  // Title shadow
+  ctx.fillStyle = 'rgba(0,0,0,0.3)';
+  ctx.fillText('BLOBBY', W / 2 + 3, 153);
+  ctx.fillText('VOLLEY', W / 2 + 3, 203);
+
+  // Title gradient
+  ctx.fillStyle = '#e63946';
+  ctx.fillText('BLOBBY', W / 2, 150);
+  ctx.fillStyle = '#457b9d';
+  ctx.fillText('VOLLEY', W / 2, 200);
+
+  // Menu buttons
+  const btnW = 320, btnH = 50;
+
+  // VS Computer
+  ctx.fillStyle = hoveredBtn === 0 ? '#e63946' : '#333';
+  roundRect(W / 2 - btnW / 2, 280, btnW, btnH, 8);
+  ctx.font = '14px "Press Start 2P", monospace';
+  ctx.fillStyle = '#fff';
+  ctx.fillText('VS COMPUTER', W / 2, 312);
+
+  // 2 Players
+  ctx.fillStyle = hoveredBtn === 1 ? '#457b9d' : '#333';
+  roundRect(W / 2 - btnW / 2, 350, btnW, btnH, 8);
+  ctx.fillStyle = '#fff';
+  ctx.fillText('2 PLAYERS', W / 2, 382);
+
+  // Instructions
+  ctx.font = '9px "Press Start 2P", monospace';
+  ctx.fillStyle = 'rgba(0,0,0,0.5)';
+  ctx.fillText('P1: A/D/W   P2: ←/→/↑   SPACE: Serve   P: Pause', W / 2, 460);
+  ctx.fillText('First to 15 pts (2 pt lead) • Only server scores', W / 2, 485);
+  ctx.fillText('Max 3 touches per side', W / 2, 505);
+}
+
+function drawPaused() {
+  ctx.fillStyle = 'rgba(0,0,0,0.5)';
+  ctx.fillRect(0, 0, W, H);
+  ctx.font = '28px "Press Start 2P", monospace';
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#FFD700';
+  ctx.fillText('PAUSED', W / 2, H / 2 - 10);
+  ctx.font = '12px "Press Start 2P", monospace';
+  ctx.fillStyle = '#fff';
+  ctx.fillText('Press P to resume', W / 2, H / 2 + 30);
+}
+
+function drawGameOver() {
+  drawBackground();
+  drawNet();
+  drawBlob(blobs[0]);
+  drawBlob(blobs[1]);
+  drawScore();
+
+  ctx.fillStyle = 'rgba(0,0,0,0.6)';
+  ctx.fillRect(0, 0, W, H);
+
+  const winnerName = winner === 0 ? 'PLAYER 1' : (mode === 'cpu' ? 'COMPUTER' : 'PLAYER 2');
+  const winColor = winner === 0 ? '#e63946' : '#457b9d';
+
+  ctx.font = '24px "Press Start 2P", monospace';
+  ctx.textAlign = 'center';
+  ctx.fillStyle = winColor;
+  ctx.fillText(winnerName, W / 2, 220);
+  ctx.fillStyle = '#FFD700';
+  ctx.fillText('WINS!', W / 2, 260);
+
+  ctx.font = '18px "Press Start 2P", monospace';
+  ctx.fillStyle = '#fff';
+  ctx.fillText(scores[0] + ' : ' + scores[1], W / 2, 310);
+
+  // Buttons
+  const btnW = 280, btnH = 45;
+  ctx.fillStyle = hoveredBtn === 0 ? '#2a9d8f' : '#333';
+  roundRect(W / 2 - btnW / 2, 360, btnW, btnH, 8);
+  ctx.font = '12px "Press Start 2P", monospace';
+  ctx.fillStyle = '#fff';
+  ctx.fillText('PLAY AGAIN', W / 2, 389);
+
+  ctx.fillStyle = hoveredBtn === 1 ? '#666' : '#333';
+  roundRect(W / 2 - btnW / 2, 420, btnW, btnH, 8);
+  ctx.fillStyle = '#fff';
+  ctx.fillText('MENU', W / 2, 449);
+}
+
+function roundRect(x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.lineTo(x + w - r, y);
+  ctx.quadraticCurveTo(x + w, y, x + w, y + r);
+  ctx.lineTo(x + w, y + h - r);
+  ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+  ctx.lineTo(x + r, y + h);
+  ctx.quadraticCurveTo(x, y + h, x, y + h - r);
+  ctx.lineTo(x, y + r);
+  ctx.quadraticCurveTo(x, y, x + r, y);
+  ctx.closePath();
+  ctx.fill();
+}
+
+// ─── Mouse / Click ───
+let hoveredBtn = -1;
+let mouseX = 0, mouseY = 0;
+
+canvas.addEventListener('mousemove', e => {
+  const rect = canvas.getBoundingClientRect();
+  const scaleX = W / rect.width;
+  const scaleY = H / rect.height;
+  mouseX = (e.clientX - rect.left) * scaleX;
+  mouseY = (e.clientY - rect.top) * scaleY;
+});
+
+canvas.addEventListener('click', e => {
+  const rect = canvas.getBoundingClientRect();
+  const scaleX = W / rect.width;
+  const scaleY = H / rect.height;
+  const cx = (e.clientX - rect.left) * scaleX;
+  const cy = (e.clientY - rect.top) * scaleY;
+
+  if (state === 'menu') {
+    const btnW = 320, btnH = 50;
+    const bx = W / 2 - btnW / 2;
+    if (cx >= bx && cx <= bx + btnW) {
+      if (cy >= 280 && cy <= 330) startGame('cpu');
+      if (cy >= 350 && cy <= 400) startGame('pvp');
+    }
+  } else if (state === 'gameover') {
+    const btnW = 280, btnH = 45;
+    const bx = W / 2 - btnW / 2;
+    if (cx >= bx && cx <= bx + btnW) {
+      if (cy >= 360 && cy <= 405) startGame(mode);
+      if (cy >= 420 && cy <= 465) { state = 'menu'; }
+    }
+  }
+});
+
+function updateHover() {
+  hoveredBtn = -1;
+  if (state === 'menu') {
+    const btnW = 320, btnH = 50;
+    const bx = W / 2 - btnW / 2;
+    if (mouseX >= bx && mouseX <= bx + btnW) {
+      if (mouseY >= 280 && mouseY <= 330) hoveredBtn = 0;
+      if (mouseY >= 350 && mouseY <= 400) hoveredBtn = 1;
+    }
+  } else if (state === 'gameover') {
+    const btnW = 280, btnH = 45;
+    const bx = W / 2 - btnW / 2;
+    if (mouseX >= bx && mouseX <= bx + btnW) {
+      if (mouseY >= 360 && mouseY <= 405) hoveredBtn = 0;
+      if (mouseY >= 420 && mouseY <= 465) hoveredBtn = 1;
+    }
+  }
+}
+
+// ─── Game Loop ───
+function gameLoop() {
+  updateHover();
+
+  if (state === 'menu') {
+    drawMenu();
+  } else if (state === 'playing') {
+    update();
+    drawBackground();
+    drawNet();
+    drawBlob(blobs[0]);
+    drawBlob(blobs[1]);
+    drawBall();
+    drawScore();
+  } else if (state === 'paused') {
+    drawBackground();
+    drawNet();
+    drawBlob(blobs[0]);
+    drawBlob(blobs[1]);
+    drawBall();
+    drawScore();
+    drawPaused();
+    if (keys['KeyP'] && !pauseDebounce) {
+      state = 'playing';
+      pauseDebounce = true;
+    }
+    if (!keys['KeyP']) pauseDebounce = false;
+  } else if (state === 'gameover') {
+    drawGameOver();
+  }
+
+  requestAnimationFrame(gameLoop);
+}
+
+// Start
+gameLoop();
+</script>
+</body>
+</html>
